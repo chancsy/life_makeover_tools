@@ -40,7 +40,13 @@ SCRCPY_WINDOW_TITLE = 'fun_time_wonder_connect'  # fixed title passed to scrcpy 
 GRID_ROWS = 8
 GRID_COLS = 6
 
-TAP_DELAY                = 0.03  # seconds between tapping card 1 and card 2
+TAP_DELAY                = 0.05  # seconds between tapping card 1 and card 2 (was 0.03)
+MIN_PAIR_PAUSE           = 0.05  # shortest pause between pairs (it went down to 10 ms once reshuffle
+                                  # waits used up the pacing budget). Phone 2026-12-09, ~400 links: one
+                                  # card-2 tap ignored, 30 ms after card 1, which came 47 ms after the
+                                  # previous pair; which gap caused it is unknown, so both are >= 50 ms
+                                  # (100 ms felt too slow: half the pauses of a 14 s game sat at it).
+                                  # Each adb tap adds ~90 ms over Wi-Fi on top.
 LOOP_DELAY               = 0.03   # seconds after a successful link (game input processing time)
 RESHUFFLE_POLL           = 0.5   # scrcpy: seconds between reshuffle polls
 RESHUFFLE_TIMEOUT        = 4.0   # scrcpy: tap reshuffle button after this many seconds
@@ -54,7 +60,10 @@ PIXEL_KEEP               = 0.7   # the template is the central 70% of the card c
 PIXEL_SLACK              = 0.06  # slide it ± 6% of the crop size (4 px at 65 px) for small misalignments
 ORPHAN_SIM_MIN           = 0.70  # min pixel_sim to accept an orphan / triplet merge; skip if below
 EMPTY_CELL_SIM_THRESHOLD = 0.97  # min color_sim to classify a cell as empty (vs a card)
-RESHUFFLE_DIFF_THRESHOLD = 8.0   # min grid mean-pixel-diff to declare board changed
+RESHUFFLE_DIFF_THRESHOLD = 8.0   # grid mean-pixel-diff that means "reshuffled", on a fuller board
+RESHUFFLE_DIFF_PER_CARD  = 0.3   # ...scaled down with the cards left: a reshuffle changes the grid by
+RESHUFFLE_DIFF_MIN       = 2.0   # ~0.5-0.65 per card (phone, 29 waits: 6.2 with 12 cards, 28 with 46);
+                                 # noise while waiting <= ~4 on the first poll, < 2 after
 
 # ---------------------------------------------------------------------------
 # Config helpers
@@ -465,66 +474,78 @@ class PacingController:
       - Last 6 pairs: fast (finishing up)
 
     Total game time aims at `target` seconds (default 14, changeable from the
-    main menu, saved in config.json). The pause budget = target minus the
-    processing time (PROCESSING_PER_PAIR per pair) is pre-distributed across
-    pairs by weight, scaled by one random speed factor per game (SPEED_RANGE)
-    plus ±3% jitter per pair. When a reshuffle consumes wall time, remaining
-    delays are scaled down proportionally.
+    main menu, saved in config.json), moved by one random speed factor per game
+    (SPEED_RANGE, applied to the pause budget). Before each pause the controller
+    looks at the clock: time left = goal - elapsed - remaining pairs x the work
+    per pair measured so far in this game (PROCESSING_PER_PAIR until 3 pairs are
+    done). That time is shared over the pauses still to come by weight, ±3%
+    jitter. So a slow device or connection, and reshuffle waits, are made up
+    from the pauses still to come. No pause is shorter than MIN_PAIR_PAUSE.
     """
 
     FAST_START = 5
     FAST_END   = 6
     DEFAULT_TARGET      = 14.0
-    PROCESSING_PER_PAIR = 0.26            # measured with --no-pacing (6.2 s / 24 pairs)
+    PROCESSING_PER_PAIR = 0.35            # first guess only; phone over Wi-Fi measured 0.34-0.36 s
+                                          # (screenshot/parse + 2 adb taps + TAP_DELAY 0.05)
+    MEASURE_AFTER       = 3               # pairs done before the measured work per pair is used
     SPEED_RANGE         = (0.857, 1.071)  # per-game factor on the pause budget
 
     @classmethod
+    def _weights(cls, total):
+        """Pause weight per pair: fast start, slow middle, fast end."""
+        return [0.4 if n <= cls.FAST_START else 0.6 if n > total - cls.FAST_END else 3.0
+                for n in range(1, total + 1)]
+
+    @classmethod
     def expected_range(cls, target, pairs=24):
-        """(min, max) total seconds a game of `pairs` pairs should take for `target`, before reshuffles."""
+        """(min, max) total seconds a game of `pairs` pairs should take for `target` with the first-guess
+        work per pair, before reshuffles (each pause at least MIN_PAIR_PAUSE)."""
         work = pairs * cls.PROCESSING_PER_PAIR
         budget = max(0.0, target - work)
-        return work + budget * cls.SPEED_RANGE[0], work + budget * cls.SPEED_RANGE[1]
+        weights = cls._weights(pairs)
+        total_w = sum(weights)
+        return tuple(work + sum(max(MIN_PAIR_PAUSE, budget * w / total_w * s) for w in weights)
+                     for s in cls.SPEED_RANGE)
 
-    def __init__(self, total_pairs, target=DEFAULT_TARGET, processing_per_pair=PROCESSING_PER_PAIR):
+    def __init__(self, total_pairs, target=DEFAULT_TARGET, processing_per_pair=PROCESSING_PER_PAIR,
+                 start=None):
         self._total = max(1, total_pairs)
         self._pair  = 0
-        budget = max(0.0, target - self._total * processing_per_pair)
-
-        weights = []
-        for i in range(self._total):
-            n = i + 1
-            if n <= self.FAST_START:
-                w = 0.4
-            elif n > self._total - self.FAST_END:
-                w = 0.6
-            else:
-                w = 3.0
-            weights.append(w)
-
-        total_w = sum(weights) or 1.0
-        self._delays = [budget * w / total_w for w in weights]
+        self._weights_list = self._weights(self._total)
+        self._work_guess = processing_per_pair
         # Global speed factor chosen once per game — drives total-time variance.
         # Per-pair jitter alone averages out over 24 pairs; this does not.
-        self._speed = random.uniform(*self.SPEED_RANGE)  # default target 14 s -> ~12.9–14.6 s
+        self._speed = random.uniform(*self.SPEED_RANGE)
+        budget = max(0.0, target - self._total * processing_per_pair)
+        self._goal  = target + budget * (self._speed - 1.0)   # this game's total, in seconds
+        self._start = time.perf_counter() if start is None else start
+        self._paused = 0.0    # pauses handed out so far
+        self._waited = 0.0    # reshuffle waits so far
 
     def record_reshuffle(self, seconds_lost):
-        """Scale down remaining delays to compensate for time lost to reshuffle."""
-        remaining_total = sum(self._delays[self._pair:])
-        if remaining_total <= 0:
-            return
-        reduction = min(seconds_lost, remaining_total)
-        factor = max(0.0, 1.0 - reduction / remaining_total)
-        for i in range(self._pair, len(self._delays)):
-            self._delays[i] *= factor
-        print(f'  [pacing] reshuffle -{seconds_lost:.1f}s → remaining delays ×{factor:.0%}')
+        """Note time spent waiting for a reshuffle: it is not work, and the clock makes it up."""
+        self._waited += seconds_lost
+        print(f'  [pacing] reshuffle -{seconds_lost:.1f}s, made up from the pauses still to come')
+
+    def work_per_pair(self):
+        """Work per pair measured in this game (elapsed minus pauses and waits), or the first guess."""
+        if self._pair < self.MEASURE_AFTER:
+            return self._work_guess
+        work = time.perf_counter() - self._start - self._paused - self._waited
+        return max(0.0, work / self._pair)
 
     def next_delay(self):
-        if self._pair >= len(self._delays):
-            return 0.02
-        base  = self._delays[self._pair]
-        self._pair += 1
-        d = base * self._speed * random.uniform(0.97, 1.03)
-        return max(0.01, d)
+        """Pause after the pair just tapped."""
+        self._pair = min(self._pair + 1, self._total)
+        elapsed   = time.perf_counter() - self._start
+        work_left = (self._total - self._pair) * self.work_per_pair()
+        time_left = self._goal - elapsed - work_left
+        weights   = self._weights_list[self._pair - 1:]
+        d = max(0.0, time_left) * weights[0] / sum(weights) * random.uniform(0.97, 1.03)
+        d = max(MIN_PAIR_PAUSE, d)
+        self._paused += d
+        return d
 
     @property
     def pair_num(self):
@@ -767,9 +788,9 @@ class GameAssistant:
                     timing_log.append(('START', 0.0))
                     occupied = sum(1 for r in range(self.parser.rows)
                                    for c in range(self.parser.cols) if grid[r][c] != 0)
-                    pacing = PacingController(occupied // 2, target=pacing_target)
+                    pacing = PacingController(occupied // 2, target=pacing_target, start=t_game_start)
                     print(f'  [pacing] target={pacing_target:.1f}s  speed factor={pacing._speed:.3f}  '
-                          f'(budget ×{pacing._speed:.0%})')
+                          f'(budget ×{pacing._speed:.0%}, goal {pacing._goal:.1f}s)')
                     self._print_grid(grid)
 
             # ── Board clear? ──
@@ -803,7 +824,8 @@ class GameAssistant:
                     time.sleep(TAP_DELAY)
                     self._tap_cell(centers, r2, c2)
                     d = 0.0 if no_pacing else (pacing.next_delay() if pacing else LOOP_DELAY)
-                    print(f'  [pacing] pair {pacing.pair_num}/{pacing._total}  delay={d*1000:.0f}ms')
+                    print(f'  [pacing] pair {pacing.pair_num}/{pacing._total}  delay={d*1000:.0f}ms  '
+                  f'work/pair={pacing.work_per_pair()*1000:.0f}ms')
                     time.sleep(d)
                     grid[r1][c1] = 0
                     grid[r2][c2] = 0
@@ -816,7 +838,11 @@ class GameAssistant:
                 # pairs cleared since then, so comparing with it reported those cleared cards as a
                 # reshuffle (board_diff ~15-20), re-read the unchanged board and waited again.
                 # Clearing one pair changes the grid by only ~1.7, so a clear animation still
-                # running in this frame stays well under RESHUFFLE_DIFF_THRESHOLD.
+                # running in this frame stays under the threshold, except on a nearly empty board,
+                # where a false "reshuffle" only costs a re-read and a second wait.
+                reshuffle_threshold = min(RESHUFFLE_DIFF_THRESHOLD,
+                                          max(RESHUFFLE_DIFF_MIN, RESHUFFLE_DIFF_PER_CARD * occupied))
+                print(f'  [reshuffle] {occupied} cards left -> board_diff threshold {reshuffle_threshold:.1f}')
                 prev_board = self._take_screenshot()
                 if prev_board is None:
                     prev_board = screenshot
@@ -829,7 +855,7 @@ class GameAssistant:
                     elapsed = time.perf_counter() - t_wait_start
                     diff = self.parser._board_diff(prev_board, new_board)
                     print(f'  [board_diff] {diff:.2f}  elapsed={elapsed:.1f}s')
-                    if diff > RESHUFFLE_DIFF_THRESHOLD:
+                    if diff > reshuffle_threshold:
                         print('Reshuffle detected (large diff), resuming...')
                         if pacing:
                             pacing.record_reshuffle(elapsed)
@@ -869,7 +895,8 @@ class GameAssistant:
             time.sleep(TAP_DELAY)
             self._tap_cell(centers, r2, c2)
             d = 0.0 if no_pacing else (pacing.next_delay() if pacing else LOOP_DELAY)
-            print(f'  [pacing] pair {pacing.pair_num}/{pacing._total}  delay={d*1000:.0f}ms')
+            print(f'  [pacing] pair {pacing.pair_num}/{pacing._total}  delay={d*1000:.0f}ms  '
+                  f'work/pair={pacing.work_per_pair()*1000:.0f}ms')
             time.sleep(d)
 
             # ── Update local grid — mark cells as cleared, skip screenshot ──
@@ -1028,7 +1055,7 @@ def _menu(use_scrcpy, capture, pacing_target, no_pacing=False):
 
 def _ask_target(current):
     """Prompt for a new target game time; returns the new value, or `current` if unchanged / invalid."""
-    min_total = PacingController.expected_range(0)[0]   # pure processing time, no pauses
+    min_total = PacingController.expected_range(0)[0]   # processing time + the minimum pauses
     raw = input(f'  New target in seconds (Enter = keep {current:.1f}): ').strip()
     if not raw:
         return current
@@ -1041,9 +1068,10 @@ def _ask_target(current):
         print('  Must be between 0 and 300 seconds - unchanged.')
         return current
     if target <= min_total:
-        print(f'  Note: below ~{min_total:.1f}s there are no pauses - the game runs as fast as it can.')
+        print(f'  Note: below ~{min_total:.1f}s only the minimum {MIN_PAIR_PAUSE:.2f}s pauses are left - '
+              f'the game runs as fast as it can.')
     lo, hi = PacingController.expected_range(target)
-    print(f'  Target set to {target:.1f}s (full board ~{lo:.1f}-{hi:.1f}s, plus any reshuffle waits).')
+    print(f'  Target set to {target:.1f}s (full board ~{lo:.1f}-{hi:.1f}s; reshuffle waits are made up from later pauses where they can be).')
     return target
 
 

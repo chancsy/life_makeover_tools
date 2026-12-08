@@ -74,11 +74,18 @@ python main.py --parse-debug         # raw matching metrics + interactive thresh
 
 ### Pacing (target time)
 
-Processing takes about 0.26 s per pair (~6.2 s for a full board of 24 pairs). The rest of the
-target becomes pauses, shared out fast–slow–fast (first 5 pairs quick, middle slow, last 6 quick),
-times one random speed factor per game (0.857–1.071) and ±3% per pair. A target of 14 s finishes
-in about 12.9–14.6 s; time lost to a reshuffle is taken off the remaining pauses. Below ~6.2 s
-there are no pauses.
+Each game aims at a goal: the target, with one random speed factor per game (0.857–1.071) on its
+pause budget, so a 14 s target gives a goal of about 13.2–14.4 s. Before each pause the tool
+looks at the clock: time left = goal − time so far − pairs left × the work per pair measured in
+this game. The work is screenshot and parse, two taps and the 0.05 s between them (`TAP_DELAY`):
+about 0.35 s on a phone over Wi-Fi (0.35 s is also the first guess, used until 3 pairs are done).
+That time is shared out fast–slow–fast over the pauses still to come (first 5 pairs quick, middle
+slow, last 6 quick), ±3% per pair. No pause is shorter than 0.05 s (`MIN_PAIR_PAUSE`).
+
+So a slower device or connection, and a reshuffle wait (~2.6 s), are made up from the pauses still
+to come, as far as they reach: at 14 s one reshuffle is mostly made up, two are not. Below ~9.6 s
+(the work plus the minimum pauses) the game runs as fast as it can. Each pause line in the log
+shows the measured work: `[pacing] pair 7/24  delay=348ms  work/pair=352ms`.
 
 ### Output files
 

@@ -61,14 +61,18 @@ Values below are the constants at the top of `main.py` (as of 2026-12-09); the c
 1. No pairs found → start polling for reshuffle immediately
    (every `RESHUFFLE_POLL=0.5s` with scrcpy, `RESHUFFLE_POLL_ADB=3.0s` with adb screencap)
 2. If the grid's mean pixel difference from a frame taken when "No pairs" was found
-   > `RESHUFFLE_DIFF_THRESHOLD=8.0` → reshuffle detected, re-parse. (Not the last board read's frame:
-   the pairs cleared since then made that look like a reshuffle. One pair clearing changes the grid by ~1.7.)
+   > the threshold → reshuffle detected, re-parse. The threshold is 0.3 per card left
+   (`RESHUFFLE_DIFF_PER_CARD`), at least 2.0 (`RESHUFFLE_DIFF_MIN`) and at most 8.0
+   (`RESHUFFLE_DIFF_THRESHOLD`): a reshuffle changes the grid by ~0.5-0.65 per card left (6.2 with
+   12 cards, 28 with 46), so a fixed 8.0 missed it late in a game. (The baseline is not the last board
+   read's frame: the pairs cleared since then made that look like a reshuffle. One pair clearing
+   changes the grid by ~1.7.)
    On the phone the game's own reshuffle shows up ~2.6 s after "No pairs"
 3. If `RESHUFFLE_TIMEOUT=4.0s` (adb: `RESHUFFLE_TIMEOUT_ADB=8.0s`) passes without a large diff
    (board mostly empty) → tap the reshuffle button, wait 1 s for the animation, re-parse, and save a
    `debug_timeout_<time>.png` with a per-cell dump
 4. `_cleared` is kept unchanged through all of the above
-5. Time spent waiting is taken off the remaining pacing pauses
+5. Time spent waiting is made up from the pacing pauses still to come (the pacing works from the clock)
 
 ### Path Finding
 - Tries, in order: a straight line, the two 1-bend (L) routes, then every 2-bend route through a
@@ -81,7 +85,7 @@ Values below are the constants at the top of `main.py` (as of 2026-12-09); the c
   force-link them unconditionally — the game guarantees they are the last matching pair
 
 ### Tap Timing
-- `TAP_DELAY=0.03s` between tapping card 1 and card 2; each tap lands at a random point within
+- `TAP_DELAY=0.05s` between tapping card 1 and card 2 (and at least `MIN_PAIR_PAUSE=0.05s` between pairs); each tap lands at a random point within
   ~5 px of the cell centre
 - After each pair, a pause from `PacingController` (target game time, menu `t`; see the README's
   *Pacing* section). `--no-pacing` removes the pauses
