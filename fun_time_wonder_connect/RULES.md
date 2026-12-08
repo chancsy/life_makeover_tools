@@ -60,7 +60,10 @@ Values below are the constants at the top of `main.py` (as of 2026-12-09); the c
 ### Reshuffle Flow
 1. No pairs found → start polling for reshuffle immediately
    (every `RESHUFFLE_POLL=0.5s` with scrcpy, `RESHUFFLE_POLL_ADB=3.0s` with adb screencap)
-2. If the grid's mean pixel difference > `RESHUFFLE_DIFF_THRESHOLD=8.0` → reshuffle detected, re-parse
+2. If the grid's mean pixel difference from a frame taken when "No pairs" was found
+   > `RESHUFFLE_DIFF_THRESHOLD=8.0` → reshuffle detected, re-parse. (Not the last board read's frame:
+   the pairs cleared since then made that look like a reshuffle. One pair clearing changes the grid by ~1.7.)
+   On the phone the game's own reshuffle shows up ~2.6 s after "No pairs"
 3. If `RESHUFFLE_TIMEOUT=4.0s` (adb: `RESHUFFLE_TIMEOUT_ADB=8.0s`) passes without a large diff
    (board mostly empty) → tap the reshuffle button, wait 1 s for the animation, re-parse, and save a
    `debug_timeout_<time>.png` with a per-cell dump

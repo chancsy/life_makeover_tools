@@ -812,7 +812,14 @@ class GameAssistant:
 
                 self._print_grid(grid)
                 print('No pairs -- waiting for reshuffle...')
-                prev_board = screenshot
+                # Baseline = a fresh frame. `screenshot` is from the last full board read, before the
+                # pairs cleared since then, so comparing with it reported those cleared cards as a
+                # reshuffle (board_diff ~15-20), re-read the unchanged board and waited again.
+                # Clearing one pair changes the grid by only ~1.7, so a clear animation still
+                # running in this frame stays well under RESHUFFLE_DIFF_THRESHOLD.
+                prev_board = self._take_screenshot()
+                if prev_board is None:
+                    prev_board = screenshot
                 t_wait_start = time.perf_counter()
                 timing_log.append((f'RESHUFFLE WAIT (pair {pacing.pair_num if pacing else "?"})',
                                    t_wait_start - t_game_start))

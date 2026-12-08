@@ -10,6 +10,9 @@
   - Orphan merge and triplet fix use `pixel_sim` (floor `ORPHAN_SIM_MIN = 0.70`, was `ORPHAN_COLOR_MIN` on colour).
   - Parse debug (`d`, `--parse-debug`) and the reshuffle-timeout dump print `pixel_sim` instead of `phash_dist` / `color_sim`; a lone card's dump line shows its closest other card.
 
+### Fixed
+- **False "Reshuffle detected" at every dead end.** On "No pairs" the reshuffle wait compared new frames with the frame of the *last full board read*, from before every pair cleared since, so the first poll (board_diff ~15-20) reported those cleared cards as a reshuffle, re-read the unchanged board, found no pairs again and waited a second time. The baseline is now a fresh frame (one pair clearing changes the grid by only ~1.7, threshold 8). Phone, 5 games: each dead end is one stall and one read, real reshuffle seen 2.6 s after "No pairs" (before: two stalls per dead end, 1-1.6 s after a wasted re-read).
+
 ### Removed
 - `HASH_THRESHOLD`, `COLOR_SIM_THRESHOLD`, `ORPHAN_COLOR_MIN`, `GridParser._phash` / `_color_hist` / `_center_crop`; `imagehash` dependency (requirements.txt). The HSV histogram stays for empty-cell detection.
 
