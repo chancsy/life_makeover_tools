@@ -90,7 +90,7 @@ in the console when a reshuffle times out.
 
 | Symptom | Check |
 |---|---|
-| Odd card counts / `singles=` in the grid printout, or taps on wrong cards | Menu `d`: does `grid_check_*.png` line up with the cards? If not, `setup.py --redo`. If it does, enter a known pair to see which threshold blocks it |
+| Odd card counts / `singles=` in the grid printout, or taps on wrong cards | Menu `d`: does `grid_check_*.png` line up with the cards? If not, `setup.py --redo`. If it does, enter a known pair to see its `pixel_sim` against `PIXEL_SIM_THRESHOLD` (0.87) |
 | Taps on empty cells, or pre-cleared cells not found | `setup.py --redo-hist` with the capture you play with |
 | `Reshuffle timeout -- tapping button` often | Normal late in a game (little changes on screen); check the `reshuffle_btn` region if the tap misses |
 | `Device "…" not in config` / `using "default" profile` | Run `setup.py` for this device |
@@ -102,8 +102,8 @@ Install with the project's [requirements.txt](../requirements.txt) and lib-utils
 
 | Package | Used for |
 |---|---|
-| `opencv-python`, `numpy` | Cell crops, colour histograms, empty-cell detection, debug images |
-| `imagehash`, `Pillow` | Perceptual hash (pHash) of each card for matching; `Pillow` also shows the region setup screenshot |
+| `opencv-python`, `numpy` | Cell crops, card matching (template matching), empty-cell detection (colour histograms), debug images |
+| `Pillow` | Shows the region setup screenshot |
 | `mss`, `pywin32`, `pygetwindow`, `pyautogui`, `pycaw` | scrcpy window capture (Windows) |
 
 From lib-utils: `AdbUtils` (`utils/standalone/adb_utils.py` — device, screenshots, taps, Wi-Fi),

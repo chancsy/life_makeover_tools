@@ -1,5 +1,20 @@
 # Changelog — Fun Time Wonder Connect
 
+## [0.7.0] — 2026-12-09
+
+### Changed
+- **Card matching by template matching instead of pHash + HSV histogram.** On a phone (S24 Ultra, 65 px cells in the scrcpy frame) copies of one card drifted up to 16 pHash bits apart and two hearts scored 0.67 in colour, so items were split into two types: four pots read as 2 + 2 left the only linkable pair (two pots side by side) under different type IDs, and the tool waited for a reshuffle that never came, then spent a Refresh. Raising the thresholds (16 / 0.82) still split 8 items on 5 boards, and at 14-16 with the old colour floor the wreath matched the moon.
+  - `GridParser._pixel_sim()`: the central 70% of one card crop (`PIXEL_KEEP`) slid over the other's centre ± 6% (`PIXEL_SLACK`, 4 px on the phone), both ways, OpenCV `TM_CCOEFF_NORMED`; same type at ≥ `PIXEL_SIM_THRESHOLD = 0.87`.
+  - Measured on 6 phone boards (scrcpy frames): copies 0.93-0.998, different cards ≤ 0.80 (burger vs pot); 0 items split and 0 types mixed, against 9 split with the old thresholds. Holes (wreath, donut) and part-covering items (banana) separate well. Same board at 16M / 4M / 1M / 500K bitrate: 0.960 / 0.787 down to 0.946 / 0.800, still 0 split.
+  - Board read ~200 ms instead of ~600 ms.
+  - Orphan merge and triplet fix use `pixel_sim` (floor `ORPHAN_SIM_MIN = 0.70`, was `ORPHAN_COLOR_MIN` on colour).
+  - Parse debug (`d`, `--parse-debug`) and the reshuffle-timeout dump print `pixel_sim` instead of `phash_dist` / `color_sim`; a lone card's dump line shows its closest other card.
+
+### Removed
+- `HASH_THRESHOLD`, `COLOR_SIM_THRESHOLD`, `ORPHAN_COLOR_MIN`, `GridParser._phash` / `_color_hist` / `_center_crop`; `imagehash` dependency (requirements.txt). The HSV histogram stays for empty-cell detection.
+
+---
+
 ## [0.6.1] — 2026-11-18
 
 ### Changed

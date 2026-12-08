@@ -103,7 +103,7 @@ the rest is cross-platform in principle but untested elsewhere:
 |---|---|
 | scrcpy window capture — lib-utils `WindowManager.capture_window` (finds the window with `pygetwindow`, its client area with `win32gui`; `mss` grabs the pixels) | **Yes** — `WindowManager` refuses to start elsewhere |
 | adb control, Wi-Fi (`AdbUtils`), `--adb` screenshots | No |
-| OCR (Tesseract), card matching (OpenCV, imagehash) | No |
+| OCR (Tesseract), card matching (OpenCV) | No |
 | Region setup window (tkinter) | No |
 | `requirements.txt` | Windows-only packages are marked `sys_platform == "win32"`, so it installs elsewhere |
 

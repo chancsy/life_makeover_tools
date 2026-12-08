@@ -27,20 +27,28 @@
 
 ## Tool Behavior
 
-Values below are the constants at the top of `main.py` (as of 2026-11-17); the code is the reference.
+Values below are the constants at the top of `main.py` (as of 2026-12-09); the code is the reference.
 
 ### Card Identification (per parse)
-1. **Perceptual hash (pHash)** of each cell (8% border trimmed): cells within hash distance ≤ `HASH_THRESHOLD=12` are candidates
-2. **HSV colour histogram** (centre 50% of the cell, correlation ≥ `COLOR_SIM_THRESHOLD=0.74`):
-   second filter — rejects same-pattern, different-colour cards. Kept low for scrcpy: its H.264/H.265
-   compression shifts histograms; true pairs were observed at 0.83–0.97
-3. Both conditions must pass to merge two cells into the same type ID
+1. Each cell is cropped (8% border trimmed) and compared with the **first card of each type** found
+   so far, in scan order (top-left to bottom-right)
+2. **Template matching** (`_pixel_sim`): the central `PIXEL_KEEP=0.7` of one crop (the item, not
+   the card frame) is slid over the other's centre ± `PIXEL_SLACK=0.06` of the crop size (4 px on a
+   65 px phone crop), both ways round; OpenCV `TM_CCOEFF_NORMED`, best score kept
+3. Score ≥ `PIXEL_SIM_THRESHOLD=0.87` → same type. Measured on the phone (6 boards, scrcpy frames):
+   copies of a card 0.93–0.998, different cards at most 0.80 (burger vs pot); unchanged down to
+   500K bitrate (0.946 / 0.800). Holes (wreath, donut) and items covering part of the card
+   (banana) match well: the white card showing through is the same in every copy
+4. Replaced pHash + HSV histogram (2026-12-09): copies drifted up to 16 hash bits apart on the
+   phone's small cards and hearts scored 0.67 in colour, so items were split into two types and the
+   tool waited for reshuffles that never came
 
 ### Mismatch Correction (post-parse passes)
-- **Orphan merge** (singleton + singleton): two count-1 types paired by best colour similarity,
-  floor `ORPHAN_COLOR_MIN=0.70` — skipped if below the floor
+- **Orphan merge** (singleton + singleton): two count-1 types paired by best `pixel_sim`,
+  floor `ORPHAN_SIM_MIN=0.70` — skipped if below the floor
 - **Triplet fix** (singleton + triplet): one misclassified cell from a count-3 type is
-  reassigned to the singleton type using best colour similarity, same floor
+  reassigned to the singleton type using best `pixel_sim`, same floor
+- An item can appear 2, 4 or 6 times on a board (6 seen 2026-12-09)
 
 ### Empty Cell Tracking
 - `_cleared` set: cells the tool has successfully linked — always skipped in parse

@@ -1,7 +1,7 @@
 # Fun Time Wonder Connect — Link Card Game Assistant
 #
 # Dependencies:
-#   pip install opencv-python numpy imagehash Pillow mss
+#   pip install opencv-python numpy mss
 #
 # First-time setup:
 #   python setup.py
@@ -11,8 +11,8 @@
 #   python main.py --adb                 # force adb screencap (low-speed fallback)
 #   python main.py --debug -s screenshot.png
 #
-# Note: scrcpy uses H.264/H.265 video compression. If matching accuracy degrades
-# vs adb screencap, tune HASH_THRESHOLD up and COLOR_SIM_THRESHOLD down slightly.
+# Note: scrcpy uses H.264/H.265 video compression. Card matching (PIXEL_SIM_THRESHOLD) was
+# measured on scrcpy frames from 16M down to 500K bitrate.
 
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -26,8 +26,6 @@ import time
 
 import cv2
 import numpy as np
-import imagehash
-from PIL import Image
 
 # ---------------------------------------------------------------------------
 # Config
@@ -48,11 +46,13 @@ RESHUFFLE_POLL           = 0.5   # scrcpy: seconds between reshuffle polls
 RESHUFFLE_TIMEOUT        = 4.0   # scrcpy: tap reshuffle button after this many seconds
 RESHUFFLE_POLL_ADB       = 3.0   # adb screencap: slower poll (screencap takes ~150ms)
 RESHUFFLE_TIMEOUT_ADB    = 8.0   # adb screencap: longer timeout to compensate
-HASH_THRESHOLD           = 12    # max perceptual hash distance to consider cards identical
-COLOR_SIM_THRESHOLD      = 0.74  # min HSV histogram correlation (0-1) to confirm same card type
-                                  # scrcpy H.264 compression shifts HSV histograms; true pairs
-                                  # observed in 0.83–0.97 range — keep margin below lowest seen
-ORPHAN_COLOR_MIN         = 0.70  # min color_sim to accept an orphan merge; skip if below
+PIXEL_SIM_THRESHOLD      = 0.87  # min template-match score (-1..1) for two cards to be the same type.
+                                  # Phone, 6 boards at scrcpy size: copies of a card 0.93-0.998, different
+                                  # cards at most 0.80 (burger vs pot); 500K bitrate: 0.946 / 0.800.
+                                  # Replaced pHash + HSV histogram, which split copies (pots 2+2, hearts)
+PIXEL_KEEP               = 0.7   # the template is the central 70% of the card crop (the item, not the frame)
+PIXEL_SLACK              = 0.06  # slide it ± 6% of the crop size (4 px at 65 px) for small misalignments
+ORPHAN_SIM_MIN           = 0.70  # min pixel_sim to accept an orphan / triplet merge; skip if below
 EMPTY_CELL_SIM_THRESHOLD = 0.97  # min color_sim to classify a cell as empty (vs a card)
 RESHUFFLE_DIFF_THRESHOLD = 8.0   # min grid mean-pixel-diff to declare board changed
 
@@ -74,8 +74,8 @@ def _empty_hist(profile):
 
 class GridParser:
     """
-    Divides the card grid into cells and computes perceptual hashes to group
-    matching cards into type IDs.
+    Divides the card grid into cells and groups matching cards into type IDs by
+    template matching (_pixel_sim).
 
     Empty cells are tracked explicitly via mark_cleared() — no colour-based
     detection.  Only cells the tool has cleared are ever treated as empty,
@@ -141,24 +141,31 @@ class GridParser:
         cy = int(gy1 + (row + 0.5) * cell_h)
         return cx, cy
 
-    def _phash(self, crop_bgr):
-        pil = Image.fromarray(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB))
-        return imagehash.phash(pil)
+    def _pixel_sim(self, a, b):
+        """How alike two card crops are: template-match score (TM_CCOEFF_NORMED, -1..1).
 
-    def _center_crop(self, crop_bgr, keep=0.5):
-        """Return the central keep×keep fraction of a crop (focuses on symbol, not border)."""
-        h, w = crop_bgr.shape[:2]
-        margin_y = int(h * (1 - keep) / 2)
-        margin_x = int(w * (1 - keep) / 2)
-        return crop_bgr[margin_y:h - margin_y, margin_x:w - margin_x]
+        The central PIXEL_KEEP of one crop is slid over the other's centre ± PIXEL_SLACK, both ways
+        round, best score kept. Copies of a card are the same sprite at the same size, so they score
+        ~0.93-1.0; the card frame is left out because it is identical on every card. Colour, shape
+        and holes (wreath, donut) all count, unlike pHash, which only keeps a coarse light/dark layout."""
+        return max(self._match_centre(a, b), self._match_centre(b, a))
 
-    def _color_hist(self, crop_bgr):
-        """Card-type matching: center crop to focus on symbol color, not border."""
-        return self._empty_hist_compute(self._center_crop(crop_bgr))
+    @staticmethod
+    def _match_centre(tmpl_src, target):
+        h, w = tmpl_src.shape[:2]
+        th, tw = max(1, int(h * PIXEL_KEEP)), max(1, int(w * PIXEL_KEEP))
+        y0, x0 = (h - th) // 2, (w - tw) // 2
+        s = max(1, round(min(h, w) * PIXEL_SLACK))
+        tmpl = tmpl_src[y0:y0 + th, x0:x0 + tw]
+        H, W = target.shape[:2]
+        win = target[max(0, y0 - s):min(H, y0 + th + s), max(0, x0 - s):min(W, x0 + tw + s)]
+        if win.shape[0] < th or win.shape[1] < tw:
+            return -1.0
+        return float(cv2.matchTemplate(win, tmpl, cv2.TM_CCOEFF_NORMED).max())
 
     def _empty_hist_compute(self, crop_bgr):
-        """Normalized H, S, V histograms of a crop. Empty-cell detection uses the full crop
-        (empty cells are uniform, the full crop is most distinctive); card matching the centre."""
+        """Normalized H, S, V histograms of a crop, for empty-cell detection (the full crop: empty
+        cells are uniform, so the whole cell is most distinctive)."""
         hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
         hists = []
         for ch, bins in enumerate([180, 256, 256]):
@@ -181,23 +188,20 @@ class GridParser:
 
     def _parse_cells(self, screenshot):
         """
-        Core cell scan: hash every non-cleared, non-empty cell.
-        Returns (grid, centers, hashes, colors, cell_hashes, cell_colors) without
-        any merge or correction passes.  cell_hashes/cell_colors are keyed by (r,c).
+        Core cell scan: compare every non-cleared, non-empty cell with the first card of each type.
+        Returns (grid, centers, reps, cell_crops) without any merge or correction passes:
+        reps {type_id: crop of its first card}, cell_crops {(r,c): crop}.
         """
         centers = [[None] * self.cols for _ in range(self.rows)]
         for r in range(self.rows):
             for c in range(self.cols):
                 centers[r][c] = self._cell_center_px(screenshot, r, c)
 
-        hashes      = {}   # tid -> phash
-        colors      = {}   # tid -> color_hist
-        cell_hashes = {}   # (r,c) -> phash
-        cell_colors = {}   # (r,c) -> color_hist
-        grid        = [[0] * self.cols for _ in range(self.rows)]
-        next_id     = 1
-        phash_count = 0
-        t_phash     = 0.0
+        reps       = {}   # tid -> crop of the type's first card
+        cell_crops = {}   # (r,c) -> crop
+        grid       = [[0] * self.cols for _ in range(self.rows)]
+        next_id    = 1
+        t0         = time.perf_counter()
 
         for r in range(self.rows):
             for c in range(self.cols):
@@ -207,44 +211,37 @@ class GridParser:
                 if self._empty_hist is not None:
                     if self._hist_sim(self._empty_hist_compute(crop), self._empty_hist) >= EMPTY_CELL_SIM_THRESHOLD:
                         continue  # visually empty — skip before any further processing
-                t0 = time.perf_counter()
-                h = self._phash(crop)
-                t_phash += time.perf_counter() - t0
-                phash_count += 1
-                chist = self._color_hist(crop)
-                cell_hashes[(r, c)] = h
-                cell_colors[(r, c)] = chist
+                cell_crops[(r, c)] = crop
                 matched_id = None
-                for tid, th in hashes.items():
-                    if (h - th) <= HASH_THRESHOLD and self._hist_sim(chist, colors[tid]) >= COLOR_SIM_THRESHOLD:
+                for tid, rep in reps.items():
+                    if self._pixel_sim(crop, rep) >= PIXEL_SIM_THRESHOLD:
                         matched_id = tid
                         break
                 if matched_id is None:
                     matched_id = next_id
-                    hashes[matched_id] = h
-                    colors[matched_id] = chist
+                    reps[matched_id] = crop
                     next_id += 1
                 grid[r][c] = matched_id
 
-        if phash_count:
-            avg_ms = t_phash / phash_count * 1000
-            print(f'  [time] phash x{phash_count}: {t_phash*1000:5.0f} ms  ({avg_ms:.1f} ms/cell)')
+        if cell_crops:
+            t = time.perf_counter() - t0
+            print(f'  [time] match x{len(cell_crops)}: {t*1000:5.0f} ms  ({t/len(cell_crops)*1000:.1f} ms/cell)')
 
-        return grid, centers, hashes, colors, cell_hashes, cell_colors
+        return grid, centers, reps, cell_crops
 
     def parse(self, screenshot):
         """
         Returns:
             grid:    2D list[rows][cols] — 0 = empty/cleared, 1+ = card type ID
             centers: 2D list[rows][cols] of (cx, cy) pixel coords
-            hashes:  dict {type_id: phash}
+            reps:    dict {type_id: crop of its first card}
 
         Cleared cells (from mark_cleared) are always 0.
-        All other cells are hashed; identical cards share a type ID.
+        All other cells are compared by _pixel_sim; identical cards share a type ID.
         """
-        grid, centers, hashes, colors, cell_hashes, cell_colors = self._parse_cells(screenshot)
+        grid, centers, reps, cell_crops = self._parse_cells(screenshot)
 
-        # Second pass: merge orphan singletons by best color similarity.
+        # Second pass: merge orphan singletons by best pixel similarity.
         # Game guarantees groups of 2 or 4, so any singleton must match another singleton.
         from collections import Counter
         counts = Counter(grid[r][c] for r in range(self.rows) for c in range(self.cols) if grid[r][c] != 0)
@@ -260,20 +257,17 @@ class GridParser:
                 for r2, c2 in singleton_cells[i+1:]:
                     if (r2, c2) in merged:
                         continue
-                    sim = self._hist_sim(cell_colors[(r1, c1)], cell_colors[(r2, c2)])
+                    sim = self._pixel_sim(cell_crops[(r1, c1)], cell_crops[(r2, c2)])
                     if sim > best_sim:
                         best_sim, best_rc = sim, (r2, c2)
-                if best_rc and best_sim >= ORPHAN_COLOR_MIN:
+                if best_rc and best_sim >= ORPHAN_SIM_MIN:
                     r2, c2 = best_rc
-                    new_id = grid[r1][c1]
-                    grid[r2][c2] = new_id
-                    hashes[new_id] = hashes[grid[r1][c1]]
-                    colors[new_id] = cell_colors[(r1, c1)]
-                    print(f'  [orphan] ({r1},{c1}) <-> ({r2},{c2}) merged (color_sim={best_sim:.3f})')
+                    grid[r2][c2] = grid[r1][c1]
+                    print(f'  [orphan] ({r1},{c1}) <-> ({r2},{c2}) merged (pixel_sim={best_sim:.3f})')
                     merged.add((r1, c1))
                     merged.add(best_rc)
                 elif best_rc:
-                    print(f'  [orphan] ({r1},{c1}) skipped — best color_sim={best_sim:.3f} below {ORPHAN_COLOR_MIN}')
+                    print(f'  [orphan] ({r1},{c1}) skipped — best pixel_sim={best_sim:.3f} below {ORPHAN_SIM_MIN}')
             print(f'  [orphan] total merged: {len(merged) // 2} pair(s)')
 
         # Third pass: singleton + triplet correction.
@@ -289,38 +283,37 @@ class GridParser:
                 best_sim, best_rc, best_old_id = -1, None, None
                 for t_id in triplet_ids:
                     for tr, tc in [(r, c) for r in range(self.rows) for c in range(self.cols) if grid[r][c] == t_id]:
-                        sim = self._hist_sim(cell_colors[(sr, sc)], cell_colors[(tr, tc)])
+                        sim = self._pixel_sim(cell_crops[(sr, sc)], cell_crops[(tr, tc)])
                         if sim > best_sim:
                             best_sim, best_rc, best_old_id = sim, (tr, tc), t_id
-                if best_rc and best_sim >= ORPHAN_COLOR_MIN:
+                if best_rc and best_sim >= ORPHAN_SIM_MIN:
                     tr, tc = best_rc
                     grid[tr][tc] = s_id
-                    print(f'  [triplet-fix] ({sr},{sc}) type {s_id} <-> ({tr},{tc}) type {best_old_id} reassigned (color_sim={best_sim:.3f})')
+                    print(f'  [triplet-fix] ({sr},{sc}) type {s_id} <-> ({tr},{tc}) type {best_old_id} reassigned (pixel_sim={best_sim:.3f})')
                 elif best_rc:
-                    print(f'  [triplet-fix] ({sr},{sc}) singleton — best color_sim={best_sim:.3f} below {ORPHAN_COLOR_MIN}, skipped')
+                    print(f'  [triplet-fix] ({sr},{sc}) singleton — best pixel_sim={best_sim:.3f} below {ORPHAN_SIM_MIN}, skipped')
 
-        return grid, centers, hashes
+        return grid, centers, reps
 
     def parse_verbose(self, screenshot):
         """
         Parse without any merge/correction passes.
-        For each cell that couldn't match an existing type, logs what it was
-        compared against (phash distance + color_sim) so thresholds can be tuned.
+        For each cell that couldn't match an existing type, logs its closest cards (pixel_sim)
+        so PIXEL_SIM_THRESHOLD can be tuned.
 
-        Returns (grid, centers, cell_hashes, cell_colors) — raw per-cell data
+        Returns (grid, centers, cell_crops) — raw per-cell data
         so callers can query any pair of cells directly.
         """
         from collections import Counter
 
-        grid, centers, hashes, colors, cell_hashes, cell_colors = self._parse_cells(screenshot)
+        grid, centers, reps, cell_crops = self._parse_cells(screenshot)
 
         # Report every new-type cell with its closest candidate and why it didn't match
         print('\n  [verbose] Per-cell match details (cells that became new types):')
         for r in range(self.rows):
             for c in range(self.cols):
-                if grid[r][c] == 0 or (r, c) not in cell_hashes:
+                if grid[r][c] == 0 or (r, c) not in cell_crops:
                     continue
-                h = cell_hashes[(r, c)]
                 tid = grid[r][c]
                 # A cell is a "new type" if no earlier type has the same ID
                 # (i.e., it was the first cell to get this ID).
@@ -334,22 +327,16 @@ class GridParser:
                 candidates = []
                 for r2 in range(self.rows):
                     for c2 in range(self.cols):
-                        if (r2, c2) == (r, c) or (r2, c2) not in cell_hashes:
+                        if (r2, c2) == (r, c) or (r2, c2) not in cell_crops:
                             continue
-                        dist = h - cell_hashes[(r2, c2)]
-                        sim  = self._hist_sim(cell_colors[(r, c)], cell_colors[(r2, c2)])
-                        candidates.append((dist, sim, r2, c2, grid[r2][c2]))
-                candidates.sort()
+                        sim = self._pixel_sim(cell_crops[(r, c)], cell_crops[(r2, c2)])
+                        candidates.append((sim, r2, c2, grid[r2][c2]))
+                candidates.sort(reverse=True)
                 print(f'    ({r},{c}) type={tid}  — no match found, top candidates:')
-                for dist, sim, r2, c2, t2 in candidates[:5]:
-                    flag = ''
-                    if dist <= HASH_THRESHOLD and sim < COLOR_SIM_THRESHOLD:
-                        flag = '  <-- hash OK, color blocked'
-                    elif dist > HASH_THRESHOLD and sim >= COLOR_SIM_THRESHOLD:
-                        flag = '  <-- color OK, hash blocked'
-                    elif dist <= HASH_THRESHOLD and sim >= COLOR_SIM_THRESHOLD:
-                        flag = '  <-- WOULD MATCH (should not appear here)'
-                    print(f'      vs ({r2},{c2}) type={t2}:  phash_dist={dist}  color_sim={sim:.3f}{flag}')
+                for sim, r2, c2, t2 in candidates[:5]:
+                    flag = '  <-- above threshold vs this card (not its type\'s first card)' \
+                        if sim >= PIXEL_SIM_THRESHOLD else ''
+                    print(f'      vs ({r2},{c2}) type={t2}:  pixel_sim={sim:.3f}{flag}')
 
         counts = Counter(grid[r][c] for r in range(self.rows) for c in range(self.cols) if grid[r][c] != 0)
         singles = sum(1 for n in counts.values() if n == 1)
@@ -361,7 +348,7 @@ class GridParser:
         if odd:
             print(f'  [verbose] odd-count types (impossible in game): {odd}')
 
-        return grid, centers, cell_hashes, cell_colors
+        return grid, centers, cell_crops
 
 # ---------------------------------------------------------------------------
 # Link Checker
@@ -670,11 +657,10 @@ class GameAssistant:
         path = f'debug_timeout_{ts}.png'
         img = screenshot.copy()
         print(f'\n═══ RESHUFFLE TIMEOUT DEBUG  {ts} ═══')
-        print(f'  HASH_THRESHOLD={HASH_THRESHOLD}  COLOR_SIM_THRESHOLD={COLOR_SIM_THRESHOLD}'
-              f'  ORPHAN_COLOR_MIN={ORPHAN_COLOR_MIN}')
+        print(f'  PIXEL_SIM_THRESHOLD={PIXEL_SIM_THRESHOLD}  ORPHAN_SIM_MIN={ORPHAN_SIM_MIN}')
 
         # Collect per-cell data
-        cell_data = {}  # (r,c) -> (tid, phash, hist)
+        cell_data = {}  # (r,c) -> (tid, crop)
         for r in range(self.parser.rows):
             for c in range(self.parser.cols):
                 crop, bbox = self.parser._cell_crop(screenshot, r, c)
@@ -682,39 +668,36 @@ class GameAssistant:
                 tid = grid[r][c]
                 if crop.size == 0:
                     continue
-                ph = self.parser._phash(crop)
-                hist = self.parser._color_hist(crop)
-                cell_data[(r, c)] = (tid, ph, hist)
+                cell_data[(r, c)] = (tid, crop)
                 cx_ = (x1 + x2) // 2
                 cy_ = (y1 + y2) // 2
                 cv2.putText(img, str(tid), (cx_ - 6, cy_ + 5),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 80, 255), 1)
 
-        # Per-cell summary
-        print(f'\n  {"cell":>6}  {"type":>4}  {"hash"}')
-        for (r, c), (tid, ph, _) in sorted(cell_data.items()):
-            print(f'  ({r},{c}):  type={tid:>3}  hash={ph}')
-
-        # Per-type-group: pairwise hash distance and color_sim between members
+        # Per-type-group: pairwise pixel_sim between members, and each type's closest other card
         from collections import defaultdict
         by_type = defaultdict(list)
-        for (r, c), (tid, ph, hist) in cell_data.items():
+        for (r, c), (tid, crop) in cell_data.items():
             if tid != 0:
-                by_type[tid].append(((r, c), ph, hist))
+                by_type[tid].append(((r, c), crop))
         print(f'\n  Per-type pairwise diagnostics:')
         for tid in sorted(by_type):
             members = by_type[tid]
             if len(members) < 2:
-                print(f'  type {tid:>3}: SINGLETON  {members[0][0]}')
+                (ca, crop_a), = members
+                best = max(((self.parser._pixel_sim(crop_a, crop_b), cb, t2)
+                            for t2, ms in by_type.items() if t2 != tid for cb, crop_b in ms),
+                           default=None)
+                extra = f'  closest: {best[1]} type {best[2]} pixel_sim={best[0]:.3f}' if best else ''
+                print(f'  type {tid:>3}: SINGLETON  {ca}{extra}')
                 continue
             for i in range(len(members)):
                 for j in range(i + 1, len(members)):
-                    ca, pha, ha = members[i]
-                    cb, phb, hb = members[j]
-                    hdist = pha - phb
-                    csim = self.parser._hist_sim(ha, hb)
-                    ok = 'OK' if hdist <= HASH_THRESHOLD and csim >= COLOR_SIM_THRESHOLD else 'FAIL'
-                    print(f'  type {tid:>3}: {ca}<->{cb}  hash_dist={hdist:>3}  color_sim={csim:.4f}  [{ok}]')
+                    ca, crop_a = members[i]
+                    cb, crop_b = members[j]
+                    sim = self.parser._pixel_sim(crop_a, crop_b)
+                    ok = 'OK' if sim >= PIXEL_SIM_THRESHOLD else 'FAIL'
+                    print(f'  type {tid:>3}: {ca}<->{cb}  pixel_sim={sim:.3f}  [{ok}]')
 
         cv2.imwrite(path, img)
         print(f'\n  [saved] {path}')
@@ -746,9 +729,9 @@ class GameAssistant:
 
     def _parse(self, screenshot):
         t0 = time.perf_counter()
-        grid, centers, hashes = self.parser.parse(screenshot)
+        grid, centers, reps = self.parser.parse(screenshot)
         print(f'  [time] parse total:{(time.perf_counter()-t0)*1000:5.0f} ms')
-        return grid, centers, hashes
+        return grid, centers, reps
 
     def run(self, debug=False, screenshot_path=None, no_pacing=False,
             pacing_target=PacingController.DEFAULT_TARGET):
@@ -900,7 +883,7 @@ class GameAssistant:
         """
         Parse-debug mode: no merge/correction logic, full metric output.
         After showing raw results, prompts for known correct pairs so we can
-        print the actual phash_dist and color_sim to help tune thresholds.
+        print their actual pixel_sim to help tune PIXEL_SIM_THRESHOLD.
         Saves a grid overlay image for visual position verification.
         """
         print('Taking screenshot...')
@@ -933,7 +916,7 @@ class GameAssistant:
         print(f'  Grid overlay saved -> {grid_path}  (verify cell borders align with cards)')
 
         print('\n--- Raw parse (no orphan/triplet correction) ---')
-        grid, centers, cell_hashes, cell_colors = self.parser.parse_verbose(screenshot)
+        grid, centers, cell_crops = self.parser.parse_verbose(screenshot)
 
         print('\n  Grid (type IDs, 0=empty):')
         for r in range(self.parser.rows):
@@ -970,25 +953,17 @@ class GameAssistant:
             except ValueError:
                 print('  Invalid numbers.')
                 continue
-            if (r1, c1) not in cell_hashes or (r2, c2) not in cell_hashes:
+            if (r1, c1) not in cell_crops or (r2, c2) not in cell_crops:
                 print(f'  ({r1},{c1}) or ({r2},{c2}) not found in parsed cells (empty/cleared?).')
                 continue
-            dist = cell_hashes[(r1, c1)] - cell_hashes[(r2, c2)]
-            sim  = self.parser._hist_sim(cell_colors[(r1, c1)], cell_colors[(r2, c2)])
+            sim = self.parser._pixel_sim(cell_crops[(r1, c1)], cell_crops[(r2, c2)])
             tid1, tid2 = grid[r1][c1], grid[r2][c2]
-            matched = dist <= HASH_THRESHOLD and sim >= COLOR_SIM_THRESHOLD
             print(f'  ({r1},{c1}) type={tid1}  vs  ({r2},{c2}) type={tid2}')
-            print(f'    phash_dist={dist}  color_sim={sim:.4f}')
-            print(f'    thresholds: HASH_THRESHOLD={HASH_THRESHOLD}  COLOR_SIM_THRESHOLD={COLOR_SIM_THRESHOLD}')
-            if matched:
-                print(f'    -> WOULD match with current thresholds (same type expected: {tid1 == tid2})')
+            print(f'    pixel_sim={sim:.4f}  (PIXEL_SIM_THRESHOLD={PIXEL_SIM_THRESHOLD})')
+            if sim >= PIXEL_SIM_THRESHOLD:
+                print(f'    -> WOULD match with the current threshold (same type now: {tid1 == tid2})')
             else:
-                reasons = []
-                if dist > HASH_THRESHOLD:
-                    reasons.append(f'phash_dist {dist} > {HASH_THRESHOLD} (need HASH_THRESHOLD >= {dist})')
-                if sim < COLOR_SIM_THRESHOLD:
-                    reasons.append(f'color_sim {sim:.4f} < {COLOR_SIM_THRESHOLD} (need COLOR_SIM_THRESHOLD <= {sim:.4f})')
-                print(f'    -> blocked by: {"; ".join(reasons)}')
+                print(f'    -> below the threshold (need PIXEL_SIM_THRESHOLD <= {sim:.4f})')
             print()
 
 # ---------------------------------------------------------------------------

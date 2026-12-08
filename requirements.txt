@@ -12,9 +12,6 @@ numpy>=2.3
 opencv-python>=5.0
 Pillow>=12.0
 
-# Fun Time Wonder Connect — card matching
-imagehash>=4.3.2
-
 # Vvanna Quiz — OCR + wiki answer fetch
 pytesseract>=0.3.13
 requests>=2.32
